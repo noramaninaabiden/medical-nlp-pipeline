@@ -22,7 +22,20 @@ def get_pending_notes(connection):
             WHERE p.source_row_id = n.source_row_id
               AND p.processing_status IN ('success', 'skipped')
         )
-        ORDER BY n.source_row_id
+        -- Process never-attempted notes before failed retries when a batch
+        -- limit is configured, preventing repeated failures from starving
+        -- later source notes.
+        ORDER BY
+            CASE
+                WHEN EXISTS (
+                    SELECT 1
+                    FROM silver.processed_notes AS failed
+                    WHERE failed.source_row_id = n.source_row_id
+                      AND failed.processing_status = 'failed'
+                ) THEN 1
+                ELSE 0
+            END,
+            n.source_row_id
     """
 
     if BATCH_LIMIT is not None:

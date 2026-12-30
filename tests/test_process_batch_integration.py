@@ -11,7 +11,8 @@ from urllib.parse import urlparse
 
 import psycopg
 
-from process_batch import save_failure, save_success
+import process_batch
+from process_batch import get_pending_notes, save_failure, save_success
 
 
 DATABASE_URL = os.getenv("MEDICAL_NLP_TEST_DATABASE_URL")
@@ -255,6 +256,46 @@ class PostgreSQLRetryIntegrationTests(unittest.TestCase):
                 cursor.fetchall(),
                 [("failed",), ("success",)],
             )
+
+
+    def test_batch_limit_prioritises_never_attempted_notes_over_failures(self):
+        with self.connection.cursor() as cursor:
+            cursor.execute(
+                """
+                INSERT INTO bronze.raw_clinical_notes
+                    (source_row_id, note_id, patient_id, note_text)
+                VALUES
+                    (1, 'NOTE-1', 'PATIENT-1', 'Failed note'),
+                    (2, 'NOTE-2', 'PATIENT-2', 'New note A'),
+                    (3, 'NOTE-3', 'PATIENT-3', 'Skipped note'),
+                    (4, 'NOTE-4', 'PATIENT-4', 'Successful note'),
+                    (5, 'NOTE-5', 'PATIENT-5', 'New note B')
+                """
+            )
+            cursor.execute(
+                """
+                INSERT INTO silver.processed_notes
+                    (source_row_id, note_id, patient_id, processing_status)
+                VALUES
+                    (1, 'NOTE-1', 'PATIENT-1', 'failed'),
+                    (3, 'NOTE-3', 'PATIENT-3', 'skipped'),
+                    (4, 'NOTE-4', 'PATIENT-4', 'success')
+                """
+            )
+        self.connection.commit()
+
+        original_batch_limit = process_batch.BATCH_LIMIT
+        try:
+            process_batch.BATCH_LIMIT = 2
+            pending = get_pending_notes(self.connection)
+        finally:
+            process_batch.BATCH_LIMIT = original_batch_limit
+
+        self.assertEqual(
+            [row[0] for row in pending],
+            [2, 5],
+            "New notes should fill the limited batch before failed notes retry.",
+        )
 
     def test_rollback_restores_previous_downstream_records(self):
         self.seed_existing_success()
