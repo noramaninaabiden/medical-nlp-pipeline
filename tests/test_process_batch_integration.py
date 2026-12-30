@@ -13,6 +13,7 @@ import psycopg
 
 import process_batch
 from process_batch import get_pending_notes, save_failure, save_success
+from load_bronze import sync_notes, sync_vocabulary
 
 
 DATABASE_URL = os.getenv("MEDICAL_NLP_TEST_DATABASE_URL")
@@ -71,7 +72,8 @@ class PostgreSQLRetryIntegrationTests(unittest.TestCase):
                     silver.vitals,
                     silver.processed_notes,
                     bronze.raw_extraction_results,
-                    bronze.raw_clinical_notes
+                    bronze.raw_clinical_notes,
+                    bronze.raw_seed_vocabulary
                 RESTART IDENTITY CASCADE
                 """
             )
@@ -333,6 +335,136 @@ class PostgreSQLRetryIntegrationTests(unittest.TestCase):
                 """
             )
             self.assertEqual(cursor.fetchone()[0], 1)
+
+
+    def test_note_ingestion_is_idempotent_and_updates_in_place(self):
+        from pathlib import Path
+
+        first = (
+            (("NOTE-INGEST-1",),
+             ("NOTE-INGEST-1", "PATIENT-1", "40", "2026-01-01", "Original note"),
+             "hash-original"),
+        )
+        second = (
+            (("NOTE-INGEST-1",),
+             ("NOTE-INGEST-1", "PATIENT-1", "40", "2026-01-01", "Updated note"),
+             "hash-updated"),
+        )
+
+        with self.connection.transaction():
+            initial = sync_notes(self.connection, first)
+        self.assertEqual(initial, {"inserted": 1, "updated": 0, "unchanged": 0})
+
+        with self.connection.cursor() as cursor:
+            cursor.execute("""
+                SELECT source_row_id FROM bronze.raw_clinical_notes
+                WHERE note_id = 'NOTE-INGEST-1'
+            """)
+            original_id = cursor.fetchone()[0]
+
+        with self.connection.transaction():
+            repeated = sync_notes(self.connection, first)
+        self.assertEqual(repeated, {"inserted": 0, "updated": 0, "unchanged": 1})
+
+        with self.connection.transaction():
+            changed = sync_notes(self.connection, second)
+        self.assertEqual(changed, {"inserted": 0, "updated": 1, "unchanged": 0})
+
+        with self.connection.cursor() as cursor:
+            cursor.execute("""
+                SELECT source_row_id, note_text FROM bronze.raw_clinical_notes
+                WHERE note_id = 'NOTE-INGEST-1'
+            """)
+            self.assertEqual(cursor.fetchone(), (original_id, "Updated note"))
+            cursor.execute("""
+                SELECT COUNT(*) FROM bronze.raw_clinical_notes
+                WHERE note_id = 'NOTE-INGEST-1'
+            """)
+            self.assertEqual(cursor.fetchone()[0], 1)
+
+    def test_changed_note_invalidates_previous_derived_results(self):
+        from load_bronze import sync_notes
+
+        with self.connection.cursor() as cursor:
+            cursor.execute("""
+                INSERT INTO bronze.raw_clinical_notes
+                    (source_row_id, note_id, patient_id, note_text, source_hash)
+                VALUES (77, 'NOTE-77', 'PATIENT-77', 'Old note', 'old-hash')
+            """)
+            cursor.execute("""
+                INSERT INTO silver.conditions
+                    (source_row_id, note_id, condition_name)
+                VALUES (77, 'NOTE-77', 'Old condition')
+                RETURNING condition_id
+            """)
+            condition_id = cursor.fetchone()[0]
+            cursor.execute("""
+                INSERT INTO gold.concept_matches (
+                    condition_id, source_row_id, note_id, mention_type,
+                    lexical_variant, matching_text, matched_concept_id,
+                    concept_name, match_status, embedding_model
+                )
+                VALUES (%s, 77, 'NOTE-77', 'Condition', 'Old condition',
+                        'old condition', '0', NULL, 'UNMATCHED', 'test-model')
+            """, (condition_id,))
+            cursor.execute("""
+                INSERT INTO silver.processed_notes
+                    (source_row_id, note_id, patient_id, processing_status)
+                VALUES (77, 'NOTE-77', 'PATIENT-77', 'success')
+            """)
+        self.connection.commit()
+
+        changed = (
+            (("NOTE-77",),
+             ("NOTE-77", "PATIENT-77", None, None, "Updated note"),
+             "new-hash"),
+        )
+        with self.connection.transaction():
+            summary = sync_notes(self.connection, changed)
+
+        self.assertEqual(summary["updated"], 1)
+        with self.connection.cursor() as cursor:
+            for table in (
+                "silver.conditions", "silver.medications", "silver.vitals",
+                "silver.processed_notes", "gold.concept_matches",
+            ):
+                cursor.execute(
+                    f"SELECT COUNT(*) FROM {table} WHERE source_row_id = 77"
+                )
+                self.assertEqual(cursor.fetchone()[0], 0, table)
+
+    def test_vocabulary_ingestion_updates_existing_logical_record(self):
+        from load_bronze import sync_vocabulary
+
+        first = (
+            (("C-INGEST-1", "Condition"),
+             ("C-INGEST-1", "Old concept", "Condition", "DEMO"),
+             "vocab-old"),
+        )
+        second = (
+            (("C-INGEST-1", "Condition"),
+             ("C-INGEST-1", "Updated concept", "Condition", "DEMO"),
+             "vocab-new"),
+        )
+        with self.connection.transaction():
+            self.assertEqual(sync_vocabulary(self.connection, first)["inserted"], 1)
+        with self.connection.cursor() as cursor:
+            cursor.execute("""
+                SELECT vocabulary_row_id FROM bronze.raw_seed_vocabulary
+                WHERE seed_concept_id = 'C-INGEST-1' AND domain_id = 'Condition'
+            """)
+            original_id = cursor.fetchone()[0]
+
+        with self.connection.transaction():
+            self.assertEqual(sync_vocabulary(self.connection, second)["updated"], 1)
+
+        with self.connection.cursor() as cursor:
+            cursor.execute("""
+                SELECT vocabulary_row_id, concept_name
+                FROM bronze.raw_seed_vocabulary
+                WHERE seed_concept_id = 'C-INGEST-1' AND domain_id = 'Condition'
+            """)
+            self.assertEqual(cursor.fetchone(), (original_id, "Updated concept"))
 
 
 if __name__ == "__main__":
