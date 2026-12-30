@@ -1,0 +1,25 @@
+seed_concept_id,concept_name,domain_id,vocabulary_id
+C001,Hypertension,Condition,DEMO
+C002,Generalized anxiety disorder,Condition,DEMO
+C003,Type 2 diabetes mellitus,Condition,DEMO
+C004,Allergic rhinitis,Condition,DEMO
+C005,Gastroesophageal reflux disease,Condition,DEMO
+C006,Major depressive disorder,Condition,DEMO
+C007,Asthma,Condition,DEMO
+C008,Benign paroxysmal positional vertigo,Condition,DEMO
+C009,Hyperlipidemia,Condition,DEMO
+C010,Viral upper respiratory infection,Condition,DEMO
+C011,Chronic migraine,Condition,DEMO
+D001,Lisinopril,Drug,DEMO
+D002,Sertraline,Drug,DEMO
+D003,Metformin,Drug,DEMO
+D004,Loratadine,Drug,DEMO
+D005,Famotidine,Drug,DEMO
+D006,Albuterol,Drug,DEMO
+D007,Atorvastatin,Drug,DEMO
+M001,Systolic blood pressure,Measurement,DEMO
+M002,Diastolic blood pressure,Measurement,DEMO
+M003,Heart rate,Measurement,DEMO
+M004,Respiratory rate,Measurement,DEMO
+M005,Body temperature,Measurement,DEMO
+M006,Oxygen saturation,Measurement,DEMO
