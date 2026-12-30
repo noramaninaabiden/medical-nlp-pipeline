@@ -13,183 +13,180 @@ DATA_DIR = BASE_DIR / "data"
 
 
 def build_source_hash(record):
-    """Return a stable SHA-256 hash for a source record's content."""
     payload = json.dumps(
-        record,
-        ensure_ascii=False,
-        sort_keys=True,
-        separators=(",", ":"),
+        record, ensure_ascii=False, sort_keys=True, separators=(",", ":")
     )
     return hashlib.sha256(payload.encode("utf-8")).hexdigest()
 
 
 def prepare_records(file_path, columns, key_columns):
-    """Read, validate and hash CSV rows before writing anything to Bronze."""
     df = pd.read_csv(file_path, dtype=str, keep_default_na=False)
     df = df.rename(columns={"date": "note_date"})
-
-    missing_columns = sorted(set(columns) - set(df.columns))
-    if missing_columns:
-        raise ValueError(
-            f"{file_path} is missing required columns: {missing_columns}"
-        )
-
+    missing = sorted(set(columns) - set(df.columns))
+    if missing:
+        raise ValueError(f"{file_path} is missing required columns: {missing}")
     df = df[columns]
-    records = []
-    seen_keys = set()
 
+    records = []
+    seen = set()
     for row in df.itertuples(index=False, name=None):
         record = dict(zip(columns, row))
-        key_values = tuple(record[column].strip() for column in key_columns)
-
-        if any(not value for value in key_values):
+        key = tuple(record[column].strip() for column in key_columns)
+        if any(not value for value in key):
             raise ValueError(
-                f"{file_path} contains a row with an empty source key "
-                f"({', '.join(key_columns)})."
+                f"{file_path} contains an empty source key ({', '.join(key_columns)})."
             )
-
-        if key_values in seen_keys:
-            raise ValueError(
-                f"{file_path} contains duplicate source key: {key_values}"
-            )
-        seen_keys.add(key_values)
-
-        # Preserve the original source values, while treating empty CSV
-        # fields as SQL NULL in Bronze.
+        if key in seen:
+            raise ValueError(f"{file_path} contains duplicate source key: {key}")
+        seen.add(key)
         values = tuple(value if value != "" else None for value in row)
-        source_hash = build_source_hash(record)
-        records.append((*values, source_hash))
-
+        records.append((key, values, build_source_hash(record)))
     return records
 
 
 def ensure_ingestion_schema(connection):
-    """Apply the small, backwards-compatible schema change if needed."""
     with connection.cursor() as cursor:
         cursor.execute("""
             ALTER TABLE bronze.raw_clinical_notes
-            ADD COLUMN IF NOT EXISTS source_hash TEXT;
-
+                ADD COLUMN IF NOT EXISTS source_hash TEXT;
             ALTER TABLE bronze.raw_seed_vocabulary
-            ADD COLUMN IF NOT EXISTS source_hash TEXT;
+                ADD COLUMN IF NOT EXISTS source_hash TEXT;
 
-            CREATE UNIQUE INDEX IF NOT EXISTS uq_bronze_note_version
-            ON bronze.raw_clinical_notes (note_id, source_hash)
-            WHERE note_id IS NOT NULL AND source_hash IS NOT NULL;
-
-            CREATE UNIQUE INDEX IF NOT EXISTS uq_bronze_vocabulary_version
-            ON bronze.raw_seed_vocabulary
-                (seed_concept_id, domain_id, source_hash)
-            WHERE seed_concept_id IS NOT NULL
-              AND domain_id IS NOT NULL
-              AND source_hash IS NOT NULL;
+            CREATE UNIQUE INDEX IF NOT EXISTS uq_bronze_note_source_key
+                ON bronze.raw_clinical_notes (note_id)
+                WHERE note_id IS NOT NULL;
+            CREATE UNIQUE INDEX IF NOT EXISTS uq_bronze_vocabulary_source_key
+                ON bronze.raw_seed_vocabulary (seed_concept_id, domain_id)
+                WHERE seed_concept_id IS NOT NULL AND domain_id IS NOT NULL;
         """, prepare=False)
 
 
-def load_csv_to_table(connection, file_path, table_name, columns,
-                      key_columns):
-    records = prepare_records(file_path, columns, key_columns)
-
-    column_names = ", ".join(columns)
-    placeholders = ", ".join(["%s"] * (len(columns) + 1))
-    conflict_columns = ", ".join([*key_columns, "source_hash"])
-
-    query = f"""
-        INSERT INTO {table_name} ({column_names}, source_hash)
-        VALUES ({placeholders})
-        ON CONFLICT ({conflict_columns})
-        WHERE {" AND ".join(f"{column} IS NOT NULL" for column in
-                            [*key_columns, "source_hash"])}
-        DO NOTHING
-    """
-
+def sync_notes(connection, records):
+    inserted = updated = unchanged = 0
+    columns = ["note_id", "patient_id", "age", "note_date", "note_text"]
     with connection.cursor() as cursor:
-        if records:
-            cursor.executemany(query, records)
-            inserted = cursor.rowcount
-        else:
-            inserted = 0
+        for key, values, source_hash in records:
+            cursor.execute("""
+                SELECT source_row_id, source_hash
+                FROM bronze.raw_clinical_notes
+                WHERE note_id = %s
+                FOR UPDATE
+            """, key)
+            existing = cursor.fetchone()
 
-    print(
-        f"{file_path.name}: {inserted} new source version(s); "
-        f"{len(records) - inserted} unchanged record(s) already present."
-    )
-    return {"read": len(records), "inserted": inserted,
-            "unchanged": len(records) - inserted}
+            if existing is None:
+                cursor.execute("""
+                    INSERT INTO bronze.raw_clinical_notes
+                        (note_id, patient_id, age, note_date, note_text, source_hash)
+                    VALUES (%s, %s, %s, %s, %s, %s)
+                """, (*values, source_hash))
+                inserted += 1
+                continue
+
+            source_row_id, old_hash = existing
+            if old_hash == source_hash:
+                unchanged += 1
+                continue
+
+            # Remove derived data tied to the previous note content. Preserve
+            # Bronze extraction attempts as an audit history.
+            cursor.execute(
+                "DELETE FROM gold.concept_matches WHERE source_row_id = %s",
+                (source_row_id,),
+            )
+            cursor.execute(
+                "DELETE FROM silver.conditions WHERE source_row_id = %s",
+                (source_row_id,),
+            )
+            cursor.execute(
+                "DELETE FROM silver.medications WHERE source_row_id = %s",
+                (source_row_id,),
+            )
+            cursor.execute(
+                "DELETE FROM silver.vitals WHERE source_row_id = %s",
+                (source_row_id,),
+            )
+            cursor.execute(
+                "DELETE FROM silver.processed_notes WHERE source_row_id = %s",
+                (source_row_id,),
+            )
+            cursor.execute("""
+                UPDATE bronze.raw_clinical_notes
+                SET patient_id = %s, age = %s, note_date = %s,
+                    note_text = %s, source_hash = %s,
+                    ingested_at = CURRENT_TIMESTAMP
+                WHERE source_row_id = %s
+            """, (*values[1:], source_hash, source_row_id))
+            updated += 1
+
+    return {"inserted": inserted, "updated": updated, "unchanged": unchanged}
+
+
+def sync_vocabulary(connection, records):
+    inserted = updated = unchanged = 0
+    with connection.cursor() as cursor:
+        for key, values, source_hash in records:
+            cursor.execute("""
+                SELECT vocabulary_row_id, source_hash
+                FROM bronze.raw_seed_vocabulary
+                WHERE seed_concept_id = %s AND domain_id = %s
+                FOR UPDATE
+            """, key)
+            existing = cursor.fetchone()
+
+            if existing is None:
+                cursor.execute("""
+                    INSERT INTO bronze.raw_seed_vocabulary
+                        (seed_concept_id, concept_name, domain_id,
+                         vocabulary_id, source_hash)
+                    VALUES (%s, %s, %s, %s, %s)
+                """, (*values, source_hash))
+                inserted += 1
+                continue
+
+            row_id, old_hash = existing
+            if old_hash == source_hash:
+                unchanged += 1
+                continue
+
+            cursor.execute("""
+                UPDATE bronze.raw_seed_vocabulary
+                SET concept_name = %s, vocabulary_id = %s,
+                    source_hash = %s, ingested_at = CURRENT_TIMESTAMP
+                WHERE vocabulary_row_id = %s
+            """, (values[1], values[3], source_hash, row_id))
+            updated += 1
+
+    return {"inserted": inserted, "updated": updated, "unchanged": unchanged}
 
 
 def main():
     notes_file = DATA_DIR / "sample_notes.csv"
     vocabulary_file = DATA_DIR / "seed_vocabulary.csv"
-
     if not notes_file.exists() or not vocabulary_file.exists():
         raise FileNotFoundError("Required CSV source file is missing.")
 
+    note_records = prepare_records(
+        notes_file,
+        ["note_id", "patient_id", "age", "note_date", "note_text"],
+        ["note_id"],
+    )
+    vocabulary_records = prepare_records(
+        vocabulary_file,
+        ["seed_concept_id", "concept_name", "domain_id", "vocabulary_id"],
+        ["seed_concept_id", "domain_id"],
+    )
+
     with psycopg.connect(**DB_CONFIG) as connection:
-        # Both files are validated before database writes, and both loads
-        # commit or roll back together.
-        notes = prepare_records(
-            notes_file,
-            ["note_id", "patient_id", "age", "note_date", "note_text"],
-            ["note_id"],
-        )
-        vocabulary = prepare_records(
-            vocabulary_file,
-            ["seed_concept_id", "concept_name", "domain_id", "vocabulary_id"],
-            ["seed_concept_id", "domain_id"],
-        )
-
         ensure_ingestion_schema(connection)
-
-        note_summary = load_prepared_records(
-            connection, notes_file, notes,
-            ["note_id", "patient_id", "age", "note_date", "note_text"],
-            ["note_id"],
-            "bronze.raw_clinical_notes",
-        )
-        vocabulary_summary = load_prepared_records(
-            connection, vocabulary_file, vocabulary,
-            ["seed_concept_id", "concept_name", "domain_id", "vocabulary_id"],
-            ["seed_concept_id", "domain_id"],
-            "bronze.raw_seed_vocabulary",
-        )
+        note_summary = sync_notes(connection, note_records)
+        vocabulary_summary = sync_vocabulary(connection, vocabulary_records)
 
     print("\nBronze ingestion summary")
-    print(f"Clinical notes inserted: {note_summary['inserted']}")
-    print(f"Vocabulary rows inserted: {vocabulary_summary['inserted']}")
+    print(f"Clinical notes: {note_summary}")
+    print(f"Vocabulary: {vocabulary_summary}")
     print("Bronze ingestion completed successfully.")
-
-
-def load_prepared_records(connection, file_path, records, columns,
-                          key_columns, table_name):
-    column_names = ", ".join(columns)
-    placeholders = ", ".join(["%s"] * (len(columns) + 1))
-    conflict_columns = ", ".join([*key_columns, "source_hash"])
-    conflict_predicate = " AND ".join(
-        f"{column} IS NOT NULL" for column in [*key_columns, "source_hash"]
-    )
-    query = f"""
-        INSERT INTO {table_name} ({column_names}, source_hash)
-        VALUES ({placeholders})
-        ON CONFLICT ({conflict_columns})
-        WHERE {conflict_predicate}
-        DO NOTHING
-    """
-
-    with connection.cursor() as cursor:
-        if records:
-            cursor.executemany(query, records)
-            inserted = cursor.rowcount
-        else:
-            inserted = 0
-
-    total = len(records)
-    print(
-        f"{file_path.name}: {inserted} new source version(s); "
-        f"{total - inserted} unchanged record(s) already present."
-    )
-    return {"read": total, "inserted": inserted,
-            "unchanged": total - inserted}
+    return {"notes": note_summary, "vocabulary": vocabulary_summary}
 
 
 if __name__ == "__main__":

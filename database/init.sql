@@ -195,3 +195,13 @@ ON bronze.raw_seed_vocabulary
 WHERE seed_concept_id IS NOT NULL
   AND domain_id IS NOT NULL
   AND source_hash IS NOT NULL;
+
+
+-- Stable logical source keys for repeatable CSV ingestion.
+CREATE UNIQUE INDEX IF NOT EXISTS uq_bronze_note_source_key
+ON bronze.raw_clinical_notes (note_id)
+WHERE note_id IS NOT NULL;
+
+CREATE UNIQUE INDEX IF NOT EXISTS uq_bronze_vocabulary_source_key
+ON bronze.raw_seed_vocabulary (seed_concept_id, domain_id)
+WHERE seed_concept_id IS NOT NULL AND domain_id IS NOT NULL;
