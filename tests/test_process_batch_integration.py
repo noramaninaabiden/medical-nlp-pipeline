@@ -467,5 +467,86 @@ class PostgreSQLRetryIntegrationTests(unittest.TestCase):
             self.assertEqual(cursor.fetchone(), (original_id, "Updated concept"))
 
 
+
+    def test_legacy_note_hash_backfill_preserves_existing_outputs(self):
+        from load_bronze import build_source_hash, sync_notes
+
+        record = {
+            "note_id": "LEGACY-1", "patient_id": "PATIENT-1",
+            "age": "40", "note_date": "2026-01-01",
+            "note_text": "Existing unchanged note",
+        }
+        source_hash = build_source_hash(record)
+        with self.connection.cursor() as cursor:
+            cursor.execute("""
+                INSERT INTO bronze.raw_clinical_notes
+                    (note_id, patient_id, age, note_date, note_text, source_row_id)
+                VALUES ('LEGACY-1', 'PATIENT-1', '40', '2026-01-01',
+                        'Existing unchanged note', 91)
+            """)
+            cursor.execute("""
+                INSERT INTO silver.conditions
+                    (source_row_id, note_id, condition_name)
+                VALUES (91, 'LEGACY-1', 'Existing diagnosis')
+            """)
+        self.connection.commit()
+
+        prepared = (
+            (("LEGACY-1",),
+             ("LEGACY-1", "PATIENT-1", "40", "2026-01-01",
+              "Existing unchanged note"),
+             source_hash),
+        )
+        with self.connection.transaction():
+            summary = sync_notes(self.connection, prepared)
+
+        self.assertEqual(summary, {"inserted": 0, "updated": 0, "unchanged": 1})
+        with self.connection.cursor() as cursor:
+            cursor.execute("""
+                SELECT source_hash FROM bronze.raw_clinical_notes
+                WHERE source_row_id = 91
+            """)
+            self.assertEqual(cursor.fetchone()[0], source_hash)
+            cursor.execute("""
+                SELECT condition_name FROM silver.conditions
+                WHERE source_row_id = 91
+            """)
+            self.assertEqual(cursor.fetchone(), ("Existing diagnosis",))
+
+    def test_legacy_vocabulary_hash_backfill_preserves_row(self):
+        from load_bronze import build_source_hash, sync_vocabulary
+
+        record = {
+            "seed_concept_id": "LEGACY-C1", "concept_name": "Legacy concept",
+            "domain_id": "Condition", "vocabulary_id": "DEMO",
+        }
+        source_hash = build_source_hash(record)
+        with self.connection.cursor() as cursor:
+            cursor.execute("""
+                INSERT INTO bronze.raw_seed_vocabulary
+                    (seed_concept_id, concept_name, domain_id, vocabulary_id,
+                     vocabulary_row_id)
+                VALUES ('LEGACY-C1', 'Legacy concept', 'Condition', 'DEMO', 92)
+            """)
+        self.connection.commit()
+
+        prepared = (
+            (("LEGACY-C1", "Condition"),
+             ("LEGACY-C1", "Legacy concept", "Condition", "DEMO"),
+             source_hash),
+        )
+        with self.connection.transaction():
+            summary = sync_vocabulary(self.connection, prepared)
+
+        self.assertEqual(summary, {"inserted": 0, "updated": 0, "unchanged": 1})
+        with self.connection.cursor() as cursor:
+            cursor.execute("""
+                SELECT vocabulary_row_id, source_hash
+                FROM bronze.raw_seed_vocabulary
+                WHERE seed_concept_id = 'LEGACY-C1'
+            """)
+            self.assertEqual(cursor.fetchone(), (92, source_hash))
+
+
 if __name__ == "__main__":
     unittest.main()
