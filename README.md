@@ -233,7 +233,7 @@ Do not commit real clinical data, credentials, private assessment materials, or 
 
 ## Project status
 
-This is an evolving portfolio project. Further work includes reproducible integration testing, more robust retry and processing-state handling, evaluation of extraction and matching separately, refreshed diagrams, and verified end-to-end run metrics.
+This is an evolving portfolio project. The current branch includes isolated PostgreSQL integration tests, incremental Bronze ingestion, safe legacy hash backfill, bounded retries for transient extraction-request failures, retry-safe downstream processing, and pipeline exit-code reporting. Further work includes separate evaluation of extraction and matching, refreshed diagrams, and verified end-to-end run metrics.
 
 ## License
 
