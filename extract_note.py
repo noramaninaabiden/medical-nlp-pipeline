@@ -6,7 +6,8 @@ from validate_data import (
     extract_vitals,
     normalize_mentions,
     validate_extraction,
-    validate_vitals
+    validate_vitals,
+    remove_allergy_medications,
 )
 
 from config import OLLAMA_BASE_URL, EXTRACTION_MODEL
@@ -94,6 +95,9 @@ Clinical note:
 
     raw_vitals = extract_vitals(str(note))
     extracted["vitals"] = validate_vitals(raw_vitals)
+    extracted["medications"] = remove_allergy_medications(
+        extracted["medications"], str(note)
+    )
 
     validate_extraction(extracted)
     
