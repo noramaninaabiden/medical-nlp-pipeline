@@ -67,7 +67,8 @@ def sync_notes(connection, records):
     with connection.cursor() as cursor:
         for key, values, source_hash in records:
             cursor.execute("""
-                SELECT source_row_id, source_hash
+                SELECT source_row_id, source_hash,
+                       patient_id, age, note_date, note_text
                 FROM bronze.raw_clinical_notes
                 WHERE note_id = %s
                 FOR UPDATE
@@ -83,10 +84,29 @@ def sync_notes(connection, records):
                 inserted += 1
                 continue
 
-            source_row_id, old_hash = existing
+            source_row_id, old_hash, *old_values = existing
             if old_hash == source_hash:
                 unchanged += 1
                 continue
+
+            # Backfill hashes for records created before this feature. If
+            # their stored content matches the CSV, preserve all existing
+            # downstream results instead of treating the migration as a change.
+            if old_hash is None:
+                stored_values = tuple(
+                    value if value is not None else "" for value in old_values
+                )
+                incoming_values = tuple(
+                    value if value is not None else "" for value in values[1:]
+                )
+                if stored_values == incoming_values:
+                    cursor.execute("""
+                        UPDATE bronze.raw_clinical_notes
+                        SET source_hash = %s
+                        WHERE source_row_id = %s
+                    """, (source_hash, source_row_id))
+                    unchanged += 1
+                    continue
 
             # Remove derived data tied to the previous note content. Preserve
             # Bronze extraction attempts as an audit history.
@@ -127,7 +147,8 @@ def sync_vocabulary(connection, records):
     with connection.cursor() as cursor:
         for key, values, source_hash in records:
             cursor.execute("""
-                SELECT vocabulary_row_id, source_hash
+                SELECT vocabulary_row_id, source_hash,
+                       concept_name, vocabulary_id
                 FROM bronze.raw_seed_vocabulary
                 WHERE seed_concept_id = %s AND domain_id = %s
                 FOR UPDATE
@@ -144,8 +165,20 @@ def sync_vocabulary(connection, records):
                 inserted += 1
                 continue
 
-            row_id, old_hash = existing
+            row_id, old_hash, old_concept_name, old_vocabulary_id = existing
             if old_hash == source_hash:
+                unchanged += 1
+                continue
+
+            if old_hash is None and (
+                old_concept_name == values[1]
+                and old_vocabulary_id == values[3]
+            ):
+                cursor.execute("""
+                    UPDATE bronze.raw_seed_vocabulary
+                    SET source_hash = %s
+                    WHERE vocabulary_row_id = %s
+                """, (source_hash, row_id))
                 unchanged += 1
                 continue
 
