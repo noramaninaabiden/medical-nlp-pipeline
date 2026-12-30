@@ -1,0 +1,19 @@
+services:
+  db:
+    image: pgvector/pgvector:pg16
+    container_name: medical-nlp-test-db
+    environment:
+      POSTGRES_DB: medical_nlp_test
+      POSTGRES_USER: medical_nlp_test
+      POSTGRES_PASSWORD: medical_nlp_test_only
+    ports:
+      - "5544:5432"
+    tmpfs:
+      - /var/lib/postgresql/data
+    volumes:
+      - ./database/init.sql:/docker-entrypoint-initdb.d/001-init.sql:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U medical_nlp_test -d medical_nlp_test"]
+      interval: 3s
+      timeout: 3s
+      retries: 20

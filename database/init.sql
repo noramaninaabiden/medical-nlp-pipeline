@@ -10,6 +10,7 @@ CREATE TABLE IF NOT EXISTS bronze.raw_clinical_notes (
     age TEXT,
     note_date TEXT,
     note_text TEXT,
+    source_hash TEXT,
     ingested_at TIMESTAMPTZ DEFAULT CURRENT_TIMESTAMP
 );
 
@@ -18,6 +19,7 @@ CREATE TABLE IF NOT EXISTS bronze.raw_seed_vocabulary (
     concept_name TEXT,
     domain_id TEXT,
     vocabulary_id TEXT,
+    source_hash TEXT,
     ingested_at TIMESTAMPTZ DEFAULT CURRENT_TIMESTAMP
 );
 
@@ -181,3 +183,25 @@ CREATE INDEX IF NOT EXISTS idx_gold_matches_concept
 
 CREATE INDEX IF NOT EXISTS idx_gold_matches_status
     ON gold.concept_matches(match_status);
+
+-- Track immutable source versions for repeatable CSV ingestion.
+CREATE UNIQUE INDEX IF NOT EXISTS uq_bronze_note_version
+ON bronze.raw_clinical_notes (note_id, source_hash)
+WHERE note_id IS NOT NULL AND source_hash IS NOT NULL;
+
+CREATE UNIQUE INDEX IF NOT EXISTS uq_bronze_vocabulary_version
+ON bronze.raw_seed_vocabulary
+    (seed_concept_id, domain_id, source_hash)
+WHERE seed_concept_id IS NOT NULL
+  AND domain_id IS NOT NULL
+  AND source_hash IS NOT NULL;
+
+
+-- Stable logical source keys for repeatable CSV ingestion.
+CREATE UNIQUE INDEX IF NOT EXISTS uq_bronze_note_source_key
+ON bronze.raw_clinical_notes (note_id)
+WHERE note_id IS NOT NULL;
+
+CREATE UNIQUE INDEX IF NOT EXISTS uq_bronze_vocabulary_source_key
+ON bronze.raw_seed_vocabulary (seed_concept_id, domain_id)
+WHERE seed_concept_id IS NOT NULL AND domain_id IS NOT NULL;

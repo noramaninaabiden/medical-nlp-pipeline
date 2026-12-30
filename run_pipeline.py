@@ -1,4 +1,4 @@
-
+import sys
 import time
 import requests
 import psycopg
@@ -81,7 +81,7 @@ def wait_for_ollama(max_attempts=60, delay=5):
 
 def sync_vocabulary():
     print("\nSyncing Bronze vocabulary into Silver...")
-    
+
     query = """
         INSERT INTO silver.seed_vocabulary AS target (
             vocabulary_row_id,
@@ -167,7 +167,6 @@ def run_stage(stage_name, stage_function):
         raise
 
 
-
 def main():
     pipeline_start = time.time()
 
@@ -187,12 +186,11 @@ def main():
     )
 
     if embedding_summary and embedding_summary["failed"] > 0:
-            raise RuntimeError(
-                "Vocabulary embedding incomplete. "
-                f"{embedding_summary['failed']} concepts failed. "
-                "Concept matching was not started."
-            )
-    
+        raise RuntimeError(
+            "Vocabulary embedding incomplete. "
+            f"{embedding_summary['failed']} concepts failed. "
+            "Concept matching was not started."
+        )
 
     extraction_summary = run_stage(
         "Clinical note extraction",
@@ -240,7 +238,11 @@ def main():
     print(f"Total runtime: {total_elapsed:.2f} seconds")
     print("=" * 60)
 
+    # A completed run with record-level failures must still be visible to
+    # shells and orchestrators as unsuccessful. Unmatched and REVIEW
+    # outcomes are valid matching results, not pipeline execution errors.
+    return 1 if has_issues else 0
 
 
 if __name__ == "__main__":
-    main()
+    raise SystemExit(main())

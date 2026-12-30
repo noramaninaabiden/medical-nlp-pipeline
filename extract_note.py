@@ -1,5 +1,6 @@
-
 import json
+import time
+
 import requests
 
 from validate_data import (
@@ -14,6 +15,49 @@ from config import OLLAMA_BASE_URL, EXTRACTION_MODEL
 
 OLLAMA_URL = f"{OLLAMA_BASE_URL}/api/chat"
 MODEL_NAME = EXTRACTION_MODEL
+
+# Retry only transient transport/server failures. Invalid model output and
+# client-side HTTP errors should fail immediately rather than be repeated.
+MAX_ATTEMPTS = 3
+RETRY_BASE_DELAY = 2
+RETRY_MAX_DELAY = 8
+REQUEST_TIMEOUT = 180
+
+
+def post_with_retries(url, *, json_payload, timeout=REQUEST_TIMEOUT):
+    for attempt in range(1, MAX_ATTEMPTS + 1):
+        try:
+            response = requests.post(
+                url, json=json_payload, timeout=timeout
+            )
+            response.raise_for_status()
+            return response
+        except requests.RequestException as error:
+            status_code = (
+                error.response.status_code
+                if isinstance(error, requests.HTTPError)
+                and error.response is not None
+                else None
+            )
+            retryable = (
+                status_code == 429
+                or (status_code is not None and 500 <= status_code < 600)
+                or status_code is None
+            )
+
+            if not retryable or attempt == MAX_ATTEMPTS:
+                raise
+
+            delay = min(
+                RETRY_BASE_DELAY * (2 ** (attempt - 1)),
+                RETRY_MAX_DELAY,
+            )
+            print(
+                f"Temporary Ollama request failure "
+                f"({attempt}/{MAX_ATTEMPTS}): {error}. "
+                f"Retrying in {delay} seconds."
+            )
+            time.sleep(delay)
 
 
 def extract_note(note):
@@ -73,19 +117,16 @@ Clinical note:
 {note}
 """
 
-    response = requests.post(
+    response = post_with_retries(
         OLLAMA_URL,
-        json={
+        json_payload={
             "model": MODEL_NAME,
             "messages": [{"role": "user", "content": prompt}],
             "stream": False,
             "think": False,
             "format": "json"
         },
-        timeout=180
     )
-
-    response.raise_for_status()
 
     result = response.json()
     raw_output = result["message"]["content"]
@@ -100,5 +141,9 @@ Clinical note:
     )
 
     validate_extraction(extracted)
-    
+
     return extracted, raw_output
+
+
+if __name__ == "__main__":
+    pass

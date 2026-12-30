@@ -22,7 +22,20 @@ def get_pending_notes(connection):
             WHERE p.source_row_id = n.source_row_id
               AND p.processing_status IN ('success', 'skipped')
         )
-        ORDER BY n.source_row_id
+        -- Process never-attempted notes before failed retries when a batch
+        -- limit is configured, preventing repeated failures from starving
+        -- later source notes.
+        ORDER BY
+            CASE
+                WHEN EXISTS (
+                    SELECT 1
+                    FROM silver.processed_notes AS failed
+                    WHERE failed.source_row_id = n.source_row_id
+                      AND failed.processing_status = 'failed'
+                ) THEN 1
+                ELSE 0
+            END,
+            n.source_row_id
     """
 
     if BATCH_LIMIT is not None:
@@ -41,6 +54,38 @@ def save_success(connection, source_row_id, note_id, patient_id,
                  extracted, raw_output):
 
     with connection.cursor() as cursor:
+
+        # Remove stale downstream results before rebuilding this note's
+        # successful output. Gold rows reference Silver mention IDs, so
+        # delete Gold first. Bronze extraction results remain an attempt log.
+        cursor.execute(
+            """
+            DELETE FROM gold.concept_matches
+            WHERE source_row_id = %s
+            """,
+            (source_row_id,)
+        )
+        cursor.execute(
+            """
+            DELETE FROM silver.conditions
+            WHERE source_row_id = %s
+            """,
+            (source_row_id,)
+        )
+        cursor.execute(
+            """
+            DELETE FROM silver.medications
+            WHERE source_row_id = %s
+            """,
+            (source_row_id,)
+        )
+        cursor.execute(
+            """
+            DELETE FROM silver.vitals
+            WHERE source_row_id = %s
+            """,
+            (source_row_id,)
+        )
 
         # Preserve the original model response.
         cursor.execute(
@@ -195,6 +240,12 @@ def save_skipped(connection, source_row_id, note_id, patient_id,
                 (source_row_id, note_id, patient_id,
                  processing_status, error_message)
             VALUES (%s, %s, %s, %s, %s)
+            ON CONFLICT (source_row_id) DO UPDATE SET
+                note_id = EXCLUDED.note_id,
+                patient_id = EXCLUDED.patient_id,
+                processing_status = EXCLUDED.processing_status,
+                error_message = EXCLUDED.error_message,
+                processed_at = CURRENT_TIMESTAMP
             """,
             (
                 source_row_id,
