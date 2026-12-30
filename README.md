@@ -1,29 +1,27 @@
 # Medical NLP Pipeline
 
-An end-to-end clinical NLP and semantic concept-matching pipeline built with Python, a locally hosted large language model, text embeddings, PostgreSQL, and pgvector.
+An end-to-end clinical NLP and semantic concept-matching pipeline built with Python, a locally hosted LLM, text embeddings, PostgreSQL, and pgvector.
 
-> **Project status:** Independent portfolio rebuild in progress. The public demo dataset, reproducible setup, automated tests, and refreshed diagrams are being prepared.
+> **Status:** Independent portfolio project. The repository includes a synthetic demo dataset and the initial pipeline implementation. The setup and results are still being validated; see the limitations below.
 
 ## Overview
 
 Clinical notes contain useful information in unstructured text. This project explores a data-engineering workflow for extracting selected clinical mentions and mapping them to canonical vocabulary concepts.
 
-The pipeline combines:
-
 1. **Clinical information extraction** — use a locally hosted LLM to identify condition and medication mentions in synthetic clinical notes.
 2. **Semantic concept matching** — generate text embeddings and retrieve similar canonical concepts with PostgreSQL and pgvector.
 3. **Traceable data processing** — organise source records, processed clinical data, and matching outputs into Bronze, Silver, and Gold layers.
 
-This is an information extraction and data engineering demonstration. It is **not** a diagnostic system, clinical decision-support tool, or substitute for professional clinical judgement.
+This is an information extraction and data-engineering demonstration. It is **not** a diagnostic system, clinical decision-support tool, or substitute for professional clinical judgement.
 
 ## Architecture
 
 ```mermaid
 flowchart TD
     A["Synthetic clinical notes"] --> B["Bronze: source notes and raw extraction"]
-    B --> C["LLM extraction"]
+    B --> C["Local LLM extraction"]
     C --> D["Silver: structured mentions and vitals"]
-    E["Canonical vocabulary"] --> F["Vocabulary normalisation and embeddings"]
+    E["Canonical vocabulary"] --> F["Normalisation and embeddings"]
     F --> G[("PostgreSQL + pgvector")]
     D --> H["Semantic retrieval and matching"]
     G --> H
@@ -42,15 +40,68 @@ Vital signs are parsed separately from the LLM extraction path and stored in Sil
 
 ## Technology
 
-- Python
-- PostgreSQL 16
-- pgvector
+- Python 3.11
+- PostgreSQL 16 with pgvector
 - Ollama
 - Qwen3.5 4B for local LLM-based extraction
 - nomic-embed-text for text embeddings (768 dimensions)
 - Docker Compose
 
-The final setup guide will document the supported local Ollama arrangement and required model downloads.
+## Quick start
+
+### Prerequisites
+
+- Docker Desktop with Docker Compose
+- Ollama installed and running on the host machine
+- The following models pulled into the host Ollama instance:
+
+```powershell
+ollama pull qwen3.5:4b
+ollama pull nomic-embed-text
+```
+
+The pipeline container connects to host Ollama at `host.docker.internal:11434`. The Compose file intentionally does not start a second Ollama instance, avoiding a split between the model-download service and the service the pipeline actually calls.
+
+### Configure and run
+
+Clone the repository, then from its root:
+
+```powershell
+Copy-Item .env.example .env
+```
+
+Edit `.env` and replace `DB_PASSWORD` with a local password. Then start the database:
+
+```powershell
+docker compose up -d db
+```
+
+Build and run the pipeline:
+
+```powershell
+docker compose build pipeline
+docker compose run --rm pipeline
+```
+
+The database is exposed on host port `5434` by default. The pipeline connects to the database over the internal Compose network on port `5432`.
+
+The first database start creates the schemas and tables from `database/init.sql`. The CSV files under `data/` are mounted read-only into the pipeline container.
+
+To stop the database:
+
+```powershell
+docker compose down
+```
+
+To remove the local database volume as well (this permanently deletes the local demo database):
+
+```powershell
+docker compose down -v
+```
+
+### Run a smaller batch
+
+Set `BATCH_LIMIT=3` in `.env` to limit the number of source notes selected for extraction. Set it back to `0` to process all remaining eligible notes.
 
 ## Matching approach
 
@@ -64,31 +115,61 @@ The matching workflow combines deterministic text handling with vector retrieval
 
 The current implementation uses a similarity threshold of 0.56. Explicitly ambiguous terms can be sent for review; mentions without an acceptable candidate remain unmatched. The similarity margin is recorded for analysis but is not currently part of the production decision rule.
 
-A cosine similarity score is a retrieval signal, **not a calibrated probability or measure of clinical correctness**.
+A cosine similarity score is a retrieval signal, **not** a calibrated probability or measure of clinical correctness.
+
+## Synthetic demo data
+
+The repository includes:
+- `data/sample_notes.csv` — 12 fictional, synthetic clinical-note examples.
+- `data/seed_vocabulary.csv` — a small illustrative vocabulary across Condition, Drug, and Measurement domains.
+
+The demo data is intentionally small and independently authored. It is not real patient data and is not intended to represent a complete clinical terminology.
+
+## Tests
+
+Run the unit tests locally with:
+
+```powershell
+py -3 -m unittest discover -s tests -v
+```
+
+The current tests cover selected validation behavior, including temperature conversion, missing and implausible vital values, allergy-listed medication filtering, mention normalisation, and extraction schema validation. They do not test live LLM output, database integration, embedding quality, or clinical correctness.
 
 ## Evaluation
 
-A manually curated retrieval evaluation script is included in the project lineage. It contains positive, negative, and ambiguous examples. Its current positive-case metrics assess whether expected concepts appear in the retrieved top-five candidates.
+A manually curated retrieval evaluation script is planned for the project. Evaluation should distinguish:
+- retrieval ranking for positive examples;
+- correct rejection of negative examples;
+- ambiguous examples requiring review;
+- end-to-end extraction quality.
 
-The existing evaluation does not measure the correctness of production rejection decisions for negative or ambiguous cases, and it does not establish clinical accuracy. Reproducible evaluation results and an expanded test suite will be published here after the independent demo environment is finalised.
+A retrieval hit rate alone cannot establish extraction correctness or clinical accuracy. Reproducible evaluation results will be published only after the standalone evaluation dataset and execution have been verified.
 
-## Data and privacy
+## Data traceability
 
-The public version is being prepared with independently authored synthetic example notes and vocabulary data. No real patient records are intended to be used.
+- Bronze source notes receive an internal `source_row_id`.
+- Silver condition and medication mentions retain the source row and note identifiers.
+- Gold match rows reference the source Silver mention through a foreign key and retain the source identifiers for inspection.
 
-Do not commit real clinical data, credentials, private assessment materials, or datasets whose redistribution rights are unclear.
+The Bronze-to-Silver relationship is maintained through application-level identifiers; not every layer relationship is enforced by a database foreign key.
 
 ## Limitations
 
 - LLM extraction can omit, misclassify, or incorrectly interpret mentions.
+- Allergy exclusion is implemented as a lightweight text-section filter and is not a comprehensive allergy reconciliation system.
+- Vital-sign plausibility ranges are illustrative data-quality checks, not diagnostic thresholds.
 - Semantic similarity does not establish that two clinical concepts are equivalent.
 - Curated aliases and ambiguity rules require maintenance.
-- The current similarity threshold is a configurable heuristic, not a clinically validated threshold.
-- The project is an educational engineering demonstration and has not been validated for clinical use.
+- The current similarity threshold is a heuristic, not a clinically validated threshold.
+- The pipeline has not been validated for clinical use.
 
-## Repository status
+## Privacy and safe use
 
-The repository is being rebuilt as a standalone public project. Setup instructions, demo data, automated tests, refreshed architecture assets, and measured evaluation results will be added as they are verified.
+Do not commit real clinical data, credentials, private assessment materials, or datasets whose redistribution rights are unclear. Use synthetic or appropriately licensed data only.
+
+## Project status
+
+This is an evolving portfolio project. Further work includes reproducible integration testing, more robust retry and processing-state handling, evaluation of extraction and matching separately, refreshed diagrams, and verified end-to-end run metrics.
 
 ## License
 
