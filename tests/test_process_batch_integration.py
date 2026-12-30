@@ -1,0 +1,298 @@
+"""Real PostgreSQL retry tests.
+
+Opt in by setting MEDICAL_NLP_TEST_DATABASE_URL to a dedicated database URL.
+For safety, the database name must be exactly "medical_nlp_test". This module
+recreates the bronze/silver/gold schemas in that database only.
+"""
+
+import os
+import unittest
+from urllib.parse import urlparse
+
+import psycopg
+
+from process_batch import save_failure, save_success
+
+
+DATABASE_URL = os.getenv("MEDICAL_NLP_TEST_DATABASE_URL")
+EXPECTED_DATABASE = "medical_nlp_test"
+
+
+@unittest.skipUnless(
+    DATABASE_URL,
+    "Set MEDICAL_NLP_TEST_DATABASE_URL to run isolated PostgreSQL tests",
+)
+class PostgreSQLRetryIntegrationTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        parsed = urlparse(DATABASE_URL)
+        database_name = parsed.path.lstrip("/")
+        if database_name != EXPECTED_DATABASE:
+            raise RuntimeError(
+                "Refusing to run destructive integration setup: "
+                f"database must be named {EXPECTED_DATABASE!r}, "
+                f"not {database_name!r}."
+            )
+
+        cls.connection = psycopg.connect(DATABASE_URL)
+        with cls.connection.cursor() as cursor:
+            cursor.execute("SELECT current_database()")
+            actual_database = cursor.fetchone()[0]
+            if actual_database != EXPECTED_DATABASE:
+                raise RuntimeError(
+                    f"Connected to unexpected database {actual_database!r}"
+                )
+
+            # This database is dedicated to integration tests. Recreate only
+            # its project schemas so the schema always matches init.sql.
+            cursor.execute(
+                "DROP SCHEMA IF EXISTS gold CASCADE; "
+                "DROP SCHEMA IF EXISTS silver CASCADE; "
+                "DROP SCHEMA IF EXISTS bronze CASCADE;",
+                prepare=False,
+            )
+            with open("database/init.sql", encoding="utf-8") as schema_file:
+                cursor.execute(schema_file.read(), prepare=False)
+        cls.connection.commit()
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.connection.close()
+
+    def setUp(self):
+        with self.connection.cursor() as cursor:
+            cursor.execute(
+                """
+                TRUNCATE TABLE
+                    gold.concept_matches,
+                    silver.conditions,
+                    silver.medications,
+                    silver.vitals,
+                    silver.processed_notes,
+                    bronze.raw_extraction_results,
+                    bronze.raw_clinical_notes
+                RESTART IDENTITY CASCADE
+                """
+            )
+        self.connection.commit()
+
+    def seed_existing_success(self):
+        with self.connection.cursor() as cursor:
+            cursor.execute(
+                """
+                INSERT INTO bronze.raw_clinical_notes
+                    (note_id, patient_id, note_text, source_row_id)
+                VALUES ('NOTE-42', 'PATIENT-7', 'Synthetic note', 42)
+                """
+            )
+            cursor.execute(
+                """
+                INSERT INTO silver.conditions
+                    (source_row_id, note_id, condition_name)
+                VALUES (42, 'NOTE-42', 'Old condition')
+                RETURNING condition_id
+                """
+            )
+            old_condition_id = cursor.fetchone()[0]
+            cursor.execute(
+                """
+                INSERT INTO silver.medications
+                    (source_row_id, note_id, medication_name)
+                VALUES (42, 'NOTE-42', 'Old medication')
+                RETURNING medication_id
+                """
+            )
+            old_medication_id = cursor.fetchone()[0]
+            cursor.execute(
+                """
+                INSERT INTO silver.vitals
+                    (source_row_id, note_id, systolic_bp)
+                VALUES (42, 'NOTE-42', 999)
+                """
+            )
+            cursor.execute(
+                """
+                INSERT INTO silver.processed_notes
+                    (source_row_id, note_id, patient_id, processing_status)
+                VALUES (42, 'NOTE-42', 'PATIENT-7', 'success')
+                """
+            )
+            cursor.execute(
+                """
+                INSERT INTO gold.concept_matches (
+                    condition_id, source_row_id, note_id, mention_type,
+                    lexical_variant, matching_text, matched_concept_id,
+                    concept_name, match_status, embedding_model
+                )
+                VALUES (
+                    %s, 42, 'NOTE-42', 'Condition', 'Old condition',
+                    'old condition', '0', NULL, 'UNMATCHED', 'test-model'
+                )
+                """,
+                (old_condition_id,),
+            )
+            cursor.execute(
+                """
+                INSERT INTO gold.concept_matches (
+                    medication_id, source_row_id, note_id, mention_type,
+                    lexical_variant, matching_text, matched_concept_id,
+                    concept_name, match_status, embedding_model
+                )
+                VALUES (
+                    %s, 42, 'NOTE-42', 'Drug', 'Old medication',
+                    'old medication', '0', NULL, 'UNMATCHED', 'test-model'
+                )
+                """,
+                (old_medication_id,),
+            )
+            cursor.execute(
+                """
+                INSERT INTO bronze.raw_extraction_results
+                    (source_row_id, note_id, model_name, raw_response,
+                     extraction_status)
+                VALUES (42, 'NOTE-42', 'test-model', 'old response', 'success')
+                """
+            )
+        self.connection.commit()
+
+    def successful_payload(self):
+        return {
+            "conditions": ["Hypertension"],
+            "medications": ["Metformin 500 mg"],
+            "vitals": {
+                "systolic_bp": 120,
+                "diastolic_bp": 80,
+                "heart_rate": 72,
+                "resp_rate": 16,
+                "temp_c": 36.8,
+                "spo2": 98,
+            },
+        }
+
+    def test_retry_replaces_gold_and_silver_but_preserves_bronze_history(self):
+        self.seed_existing_success()
+
+        with self.connection:
+            save_success(
+                self.connection, 42, "NOTE-42", "PATIENT-7",
+                self.successful_payload(), '{"attempt": "new"}',
+            )
+
+        with self.connection.cursor() as cursor:
+            cursor.execute(
+                """
+                SELECT condition_name FROM silver.conditions
+                WHERE source_row_id = 42
+                """
+            )
+            self.assertEqual(cursor.fetchall(), [("Hypertension",)])
+
+            cursor.execute(
+                """
+                SELECT medication_name FROM silver.medications
+                WHERE source_row_id = 42
+                """
+            )
+            self.assertEqual(cursor.fetchall(), [("Metformin 500 mg",)])
+
+            cursor.execute(
+                "SELECT systolic_bp FROM silver.vitals WHERE source_row_id = 42"
+            )
+            self.assertEqual(cursor.fetchone(), (120,))
+
+            cursor.execute(
+                "SELECT COUNT(*) FROM gold.concept_matches WHERE source_row_id = 42"
+            )
+            self.assertEqual(cursor.fetchone()[0], 0)
+
+            cursor.execute(
+                """
+                SELECT COUNT(*) FROM bronze.raw_extraction_results
+                WHERE source_row_id = 42
+                """
+            )
+            self.assertEqual(cursor.fetchone()[0], 2)
+
+            cursor.execute(
+                """
+                SELECT processing_status, error_message
+                FROM silver.processed_notes WHERE source_row_id = 42
+                """
+            )
+            self.assertEqual(cursor.fetchone(), ("success", None))
+
+    def test_failed_note_can_be_retried_successfully(self):
+        with self.connection:
+            save_failure(
+                self.connection, 42, "NOTE-42", "PATIENT-7",
+                "Synthetic first-attempt failure", "partial response",
+            )
+
+        with self.connection:
+            save_success(
+                self.connection, 42, "NOTE-42", "PATIENT-7",
+                self.successful_payload(), '{"attempt": "retry"}',
+            )
+
+        with self.connection.cursor() as cursor:
+            cursor.execute(
+                """
+                SELECT processing_status, error_message
+                FROM silver.processed_notes WHERE source_row_id = 42
+                """
+            )
+            self.assertEqual(cursor.fetchone(), ("success", None))
+
+            cursor.execute(
+                """
+                SELECT extraction_status
+                FROM bronze.raw_extraction_results
+                WHERE source_row_id = 42
+                ORDER BY extraction_id
+                """
+            )
+            self.assertEqual(
+                cursor.fetchall(),
+                [("failed",), ("success",)],
+            )
+
+    def test_rollback_restores_previous_downstream_records(self):
+        self.seed_existing_success()
+
+        try:
+            save_success(
+                self.connection, 42, "NOTE-42", "PATIENT-7",
+                self.successful_payload(), '{"attempt": "rolled back"}',
+            )
+            self.connection.rollback()
+        except Exception:
+            self.connection.rollback()
+            raise
+
+        with self.connection.cursor() as cursor:
+            cursor.execute(
+                "SELECT condition_name FROM silver.conditions WHERE source_row_id = 42"
+            )
+            self.assertEqual(cursor.fetchall(), [("Old condition",)])
+
+            cursor.execute(
+                "SELECT medication_name FROM silver.medications WHERE source_row_id = 42"
+            )
+            self.assertEqual(cursor.fetchall(), [("Old medication",)])
+
+            cursor.execute(
+                "SELECT COUNT(*) FROM gold.concept_matches WHERE source_row_id = 42"
+            )
+            self.assertEqual(cursor.fetchone()[0], 2)
+
+            cursor.execute(
+                """
+                SELECT COUNT(*) FROM bronze.raw_extraction_results
+                WHERE source_row_id = 42
+                """
+            )
+            self.assertEqual(cursor.fetchone()[0], 1)
+
+
+if __name__ == "__main__":
+    unittest.main()
