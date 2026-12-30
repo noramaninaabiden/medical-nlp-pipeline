@@ -49,6 +49,14 @@ The pipeline follows a medallion-style architecture, separating source data, str
 
 ![Concept match status](images/match_status.png)
 
+**Pipeline execution logs**
+
+The execution logs provide a view of the pipeline running through its processing stages and report the outcomes of the run.
+
+![Pipeline execution log — part 1](images/execution_logs1.png)
+
+![Pipeline execution log — part 2](images/execution_logs2.png)
+
 ## Technology stack
 
 | Component | Technology |
