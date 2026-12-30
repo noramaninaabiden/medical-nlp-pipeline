@@ -172,7 +172,7 @@ class PostgreSQLRetryIntegrationTests(unittest.TestCase):
     def test_retry_replaces_gold_and_silver_but_preserves_bronze_history(self):
         self.seed_existing_success()
 
-        with self.connection:
+        with self.connection.transaction():
             save_success(
                 self.connection, 42, "NOTE-42", "PATIENT-7",
                 self.successful_payload(), '{"attempt": "new"}',
@@ -222,13 +222,13 @@ class PostgreSQLRetryIntegrationTests(unittest.TestCase):
             self.assertEqual(cursor.fetchone(), ("success", None))
 
     def test_failed_note_can_be_retried_successfully(self):
-        with self.connection:
+        with self.connection.transaction():
             save_failure(
                 self.connection, 42, "NOTE-42", "PATIENT-7",
                 "Synthetic first-attempt failure", "partial response",
             )
 
-        with self.connection:
+        with self.connection.transaction():
             save_success(
                 self.connection, 42, "NOTE-42", "PATIENT-7",
                 self.successful_payload(), '{"attempt": "retry"}',
