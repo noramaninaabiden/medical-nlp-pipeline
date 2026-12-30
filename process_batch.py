@@ -20,6 +20,7 @@ def get_pending_notes(connection):
             SELECT 1
             FROM silver.processed_notes AS p
             WHERE p.source_row_id = n.source_row_id
+              AND p.processing_status IN ('success', 'skipped')
         )
         ORDER BY n.source_row_id
     """
@@ -109,6 +110,12 @@ def save_success(connection, source_row_id, note_id, patient_id,
             INSERT INTO silver.processed_notes
                 (source_row_id, note_id, patient_id, processing_status)
             VALUES (%s, %s, %s, %s)
+            ON CONFLICT (source_row_id) DO UPDATE SET
+                note_id = EXCLUDED.note_id,
+                patient_id = EXCLUDED.patient_id,
+                processing_status = EXCLUDED.processing_status,
+                error_message = NULL,
+                processed_at = CURRENT_TIMESTAMP
             """,
             (source_row_id, note_id, patient_id, "success")
         )
@@ -142,6 +149,12 @@ def save_failure(connection, source_row_id, note_id, patient_id,
                 (source_row_id, note_id, patient_id,
                  processing_status, error_message)
             VALUES (%s, %s, %s, %s, %s)
+            ON CONFLICT (source_row_id) DO UPDATE SET
+                note_id = EXCLUDED.note_id,
+                patient_id = EXCLUDED.patient_id,
+                processing_status = EXCLUDED.processing_status,
+                error_message = EXCLUDED.error_message,
+                processed_at = CURRENT_TIMESTAMP
             """,
             (
                 source_row_id,
