@@ -103,6 +103,43 @@ docker compose down -v
 
 Set `BATCH_LIMIT=3` in `.env` to limit the number of source notes selected for extraction. Set it back to `0` to process all remaining eligible notes.
 
+## Ingestion and processing reliability
+
+Bronze ingestion is incremental and idempotent:
+
+- The two CSV files are validated before database writes. Missing or duplicate logical source keys stop ingestion.
+- A stable SHA-256 hash is calculated from each source record.
+- Unchanged records are left untouched; changed notes are updated in place, retaining their internal `source_row_id`.
+- When a note's source content changes, its derived Silver and Gold records are invalidated so they can be rebuilt. Previous raw extraction attempts in Bronze are retained.
+- Vocabulary records are also updated in place using `(seed_concept_id, domain_id)` as their logical key.
+
+For databases created before source hashing was introduced, ingestion adds the `source_hash` columns and the unique logical-key indexes if they are missing. If a legacy row has no hash but its stored content matches the CSV, ingestion backfills the hash without invalidating its existing derived outputs. If the content differs, the normal changed-source handling applies.
+
+**Before the first run against an existing database, make a database backup.** The migration does not delete duplicate records automatically. If the unique indexes cannot be created because duplicate logical keys already exist, ingestion will fail; inspect and resolve those duplicates deliberately rather than deleting rows blindly. The read-only checks below can identify duplicates:
+
+```sql
+SELECT note_id, COUNT(*)
+FROM bronze.raw_clinical_notes
+WHERE note_id IS NOT NULL
+GROUP BY note_id
+HAVING COUNT(*) > 1;
+
+SELECT seed_concept_id, domain_id, COUNT(*)
+FROM bronze.raw_seed_vocabulary
+WHERE seed_concept_id IS NOT NULL
+  AND domain_id IS NOT NULL
+GROUP BY seed_concept_id, domain_id
+HAVING COUNT(*) > 1;
+```
+
+Clinical-note extraction retries transient Ollama request failures (network errors, HTTP 429, and HTTP 5xx responses) up to three attempts, with delays of two and four seconds. Client HTTP errors and invalid model output are not retried automatically.
+
+The pipeline's process exit status is meaningful:
+
+- `0` means all stages completed without extraction, skipped-note, embedding, or matching errors. Unmatched and REVIEW concept outcomes are valid results and do not by themselves fail the run.
+- `1` means the pipeline completed with record-level extraction, skipped-note, or matching errors. Fatal stage errors also terminate the run with a non-zero status.
+- Vocabulary embedding failures stop the pipeline before clinical-note extraction and concept matching.
+
 ## Matching approach
 
 The matching workflow combines deterministic text handling with vector retrieval:
@@ -127,35 +164,30 @@ The demo data is intentionally small and independently authored. It is not real 
 
 ## Tests
 
-Run the unit tests locally with:
+Run the unit and mocked orchestration tests locally with:
 
 ```powershell
 py -3 -m unittest discover -s tests -v
 ```
 
-The unit tests cover selected validation behavior and SQL-operation sequencing. They do not test live LLM output, embedding quality, or clinical correctness.
+The PostgreSQL integration-test class is skipped unless `MEDICAL_NLP_TEST_DATABASE_URL` is set. The suite does not call a live Ollama model and does not measure embedding quality or clinical correctness.
 
-### PostgreSQL retry integration tests
+### PostgreSQL integration tests
 
-The optional integration tests exercise retry behavior against a real PostgreSQL/pgvector instance. They use a separate Compose file, a dedicated database named `medical_nlp_test`, a separate host port (`5544`), and temporary in-memory database storage. They do not use the normal development database or its named volume.
+The integration tests exercise ingestion and processing behaviour against a real PostgreSQL/pgvector instance. They use a separate Compose file, a dedicated database named `medical_nlp_test`, a separate host port (`5544`), and temporary in-memory database storage. They do not use the normal development database or its named volume.
 
 From the repository root in PowerShell:
 
 ```powershell
 docker compose -f compose.integration.yaml up -d
-```
-
-Wait until the test database reports healthy:
-
-```powershell
 docker compose -f compose.integration.yaml ps
 ```
 
-Then run:
+Wait until the test database reports healthy, then run the full suite with the integration database enabled:
 
 ```powershell
 $env:MEDICAL_NLP_TEST_DATABASE_URL = "postgresql://medical_nlp_test:medical_nlp_test_only@localhost:5544/medical_nlp_test"
-py -3 -m unittest discover -s tests -p "test_process_batch_integration.py" -v
+py -3 -m unittest discover -s tests -v
 Remove-Item Env:MEDICAL_NLP_TEST_DATABASE_URL
 ```
 
@@ -165,7 +197,7 @@ Stop and remove the isolated test container:
 docker compose -f compose.integration.yaml down
 ```
 
-The integration test refuses to initialise schemas unless the connected database name is exactly `medical_nlp_test`. Its test data is synthetic. The Compose database uses temporary storage, so its contents are discarded when the container is removed. Do not change the test database name or connection URL to point at a development or production database.
+The integration test refuses to initialise schemas unless the connected database name is exactly `medical_nlp_test`. It verifies the actual connected database before recreating only the project's Bronze, Silver, and Gold schemas. Test data is synthetic. The Compose database uses temporary storage, so its contents are discarded when the container is removed. Do not change the test database name or connection URL to point at a development or production database.
 
 ## Evaluation
 
