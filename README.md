@@ -133,7 +133,39 @@ Run the unit tests locally with:
 py -3 -m unittest discover -s tests -v
 ```
 
-The current tests cover selected validation behavior, including temperature conversion, missing and implausible vital values, allergy-listed medication filtering, mention normalisation, and extraction schema validation. They do not test live LLM output, database integration, embedding quality, or clinical correctness.
+The unit tests cover selected validation behavior and SQL-operation sequencing. They do not test live LLM output, embedding quality, or clinical correctness.
+
+### PostgreSQL retry integration tests
+
+The optional integration tests exercise retry behavior against a real PostgreSQL/pgvector instance. They use a separate Compose file, a dedicated database named `medical_nlp_test`, a separate host port (`5544`), and temporary in-memory database storage. They do not use the normal development database or its named volume.
+
+From the repository root in PowerShell:
+
+```powershell
+docker compose -f compose.integration.yaml up -d
+```
+
+Wait until the test database reports healthy:
+
+```powershell
+docker compose -f compose.integration.yaml ps
+```
+
+Then run:
+
+```powershell
+$env:MEDICAL_NLP_TEST_DATABASE_URL = "postgresql://medical_nlp_test:medical_nlp_test_only@localhost:5544/medical_nlp_test"
+py -3 -m unittest discover -s tests -p "test_process_batch_integration.py" -v
+Remove-Item Env:MEDICAL_NLP_TEST_DATABASE_URL
+```
+
+Stop and remove the isolated test container:
+
+```powershell
+docker compose -f compose.integration.yaml down
+```
+
+The integration test refuses to initialise schemas unless the connected database name is exactly `medical_nlp_test`. Its test data is synthetic. The Compose database uses temporary storage, so its contents are discarded when the container is removed. Do not change the test database name or connection URL to point at a development or production database.
 
 ## Evaluation
 
