@@ -67,10 +67,10 @@ class ProcessingRetryTests(unittest.TestCase):
         self.assertEqual(first_insert, len(cleanup))
 
         # Bronze keeps every extraction attempt for traceability.
-        self.assertIn(
-            "INSERT INTO bronze.raw_extraction_results",
-            statements,
-        )
+        self.assertTrue(any(
+            query.startswith("INSERT INTO bronze.raw_extraction_results")
+            for query in statements
+        ))
         self.assertFalse(any(
             query.startswith("DELETE FROM bronze.raw_extraction_results")
             for query in statements
